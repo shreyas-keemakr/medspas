@@ -1,0 +1,65 @@
+name: gmaps
+
+# Each matrix job scrapes one chunk of Google Maps queries with gosom and uploads the
+# encrypted CSV to the `results` release. Results are encrypted because they hold lead data.
+
+on:
+    workflow_dispatch:
+        inputs:
+            chunks:
+                description: 'JSON array of chunk numbers to run'
+                default: '[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19]'
+            concurrency:
+                description: 'gosom browser tabs per job'
+                default: '6'
+
+permissions:
+    contents: write
+
+jobs:
+    scrape:
+        runs-on: ubuntu-latest
+        timeout-minutes: 350
+        strategy:
+            fail-fast: false
+            max-parallel: 20
+            matrix:
+                chunk: ${{ fromJSON(inputs.chunks) }}
+        env:
+            GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+            DATA_KEY: ${{ secrets.DATA_KEY }}
+        steps:
+            - name: Pick the query file
+              id: pick
+              run: |
+                  n=$(printf '%02d' ${{ matrix.chunk }})
+                  echo "n=$n" >> "$GITHUB_OUTPUT"
+                  gh release download inputs -R "$GITHUB_REPOSITORY" -p "gq_${n}_d*.txt" -D in
+                  f=$(ls in/gq_${n}_d*.txt)
+                  echo "file=$f" >> "$GITHUB_OUTPUT"
+                  echo "depth=$(echo "$f" | sed -E 's/.*_d([0-9]+)\.txt/\1/')" >> "$GITHUB_OUTPUT"
+                  wc -l "$f"
+
+            - name: Scrape Google Maps
+              # Stop 25 minutes before the job limit so whatever was scraped still gets uploaded.
+              continue-on-error: true
+              run: |
+                  mkdir -p out
+                  timeout 320m docker run --rm \
+                      -v "$PWD/in:/in:ro" -v "$PWD/out:/out" \
+                      gosom/google-maps-scraper:latest \
+                      -input "/${{ steps.pick.outputs.file }}" \
+                      -results "/out/gmaps_${{ steps.pick.outputs.n }}.csv" \
+                      -depth ${{ steps.pick.outputs.depth }} \
+                      -c ${{ inputs.concurrency }} \
+                      -exit-on-inactivity 5m
+
+            - name: Encrypt and upload
+              if: always()
+              run: |
+                  f="out/gmaps_${{ steps.pick.outputs.n }}.csv"
+                  test -s "$f" || { echo "no output"; exit 1; }
+                  wc -l "$f"
+                  gzip -9 "$f"
+                  openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:DATA_KEY -in "$f.gz" -out "$f.gz.enc"
+                  gh release upload results "$f.gz.enc" -R "$GITHUB_REPOSITORY" --clobber
