@@ -39,7 +39,12 @@ jobs:
               run: |
                   n=$(printf '%02d' ${{ matrix.chunk }})
                   echo "n=$n" >> "$GITHUB_OUTPUT"
-                  gh release download inputs -R "$GITHUB_REPOSITORY" -p "gq_${n}_d*.txt" -D in
+                  gh release download inputs -R "$GITHUB_REPOSITORY" -p "gq_${n}_d*.txt*" -D in
+                  # Lookup lists name real clinics, so they are uploaded encrypted like the results.
+                  for e in in/*.enc; do
+                      [ -e "$e" ] || continue
+                      openssl enc -d -aes-256-cbc -pbkdf2 -pass env:DATA_KEY -in "$e" -out "${e%.enc}" && rm "$e"
+                  done
                   f=$(ls in/gq_${n}_d*.txt)
                   echo "file=$f" >> "$GITHUB_OUTPUT"
                   echo "depth=$(echo "$f" | sed -E 's/.*_d([0-9]+)\.txt/\1/')" >> "$GITHUB_OUTPUT"
