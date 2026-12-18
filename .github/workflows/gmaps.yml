@@ -2,6 +2,8 @@ name: gmaps
 
 # Each matrix job scrapes one chunk of Google Maps queries with gosom and uploads the
 # encrypted CSV to the `results` release. Results are encrypted because they hold lead data.
+# The chunk runs in small batches, each in a fresh container with a memory cap: a long-lived
+# browser grows until the runner itself gets killed, which loses everything not yet uploaded.
 
 on:
     workflow_dispatch:
@@ -11,7 +13,10 @@ on:
                 default: '[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19]'
             concurrency:
                 description: 'gosom browser tabs per job'
-                default: '6'
+                default: '4'
+            batch:
+                description: 'queries per container run'
+                default: '40'
 
 permissions:
     contents: write
@@ -39,27 +44,35 @@ jobs:
                   echo "file=$f" >> "$GITHUB_OUTPUT"
                   echo "depth=$(echo "$f" | sed -E 's/.*_d([0-9]+)\.txt/\1/')" >> "$GITHUB_OUTPUT"
                   wc -l "$f"
+                  docker pull -q gosom/google-maps-scraper:latest
 
-            - name: Scrape Google Maps
-              # Stop 25 minutes before the job limit so whatever was scraped still gets uploaded.
-              continue-on-error: true
+            - name: Scrape in batches and upload as we go
               run: |
-                  mkdir -p out
-                  timeout 320m docker run --rm \
-                      -v "$PWD/in:/in:ro" -v "$PWD/out:/out" \
-                      gosom/google-maps-scraper:latest \
-                      -input "/${{ steps.pick.outputs.file }}" \
-                      -results "/out/gmaps_${{ steps.pick.outputs.n }}.csv" \
-                      -depth ${{ steps.pick.outputs.depth }} \
-                      -c ${{ inputs.concurrency }} \
-                      -exit-on-inactivity 5m
-
-            - name: Encrypt and upload
-              if: always()
-              run: |
-                  f="out/gmaps_${{ steps.pick.outputs.n }}.csv"
-                  test -s "$f" || { echo "no output"; exit 1; }
-                  wc -l "$f"
-                  gzip -9 "$f"
-                  openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:DATA_KEY -in "$f.gz" -out "$f.gz.enc"
-                  gh release upload results "$f.gz.enc" -R "$GITHUB_REPOSITORY" --clobber
+                  set +e
+                  n=${{ steps.pick.outputs.n }}
+                  mkdir -p out batches
+                  split -l ${{ inputs.batch }} -d -a 4 "${{ steps.pick.outputs.file }}" batches/b_
+                  start=$(date +%s)
+                  upload() {
+                      cat out/part_*.csv 2>/dev/null | awk 'NR==1 || !/^input_id,/' > "gmaps_${n}.csv"
+                      gzip -9 -c "gmaps_${n}.csv" > "gmaps_${n}.csv.gz"
+                      openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:DATA_KEY -in "gmaps_${n}.csv.gz" -out "gmaps_${n}.csv.gz.enc"
+                      gh release upload results "gmaps_${n}.csv.gz.enc" -R "$GITHUB_REPOSITORY" --clobber
+                      echo "uploaded $(wc -l < gmaps_${n}.csv) rows"
+                  }
+                  i=0
+                  for b in batches/b_*; do
+                      # Leave 25 minutes before the job limit for the last upload.
+                      if [ $(( $(date +%s) - start )) -gt $(( 320 * 60 )) ]; then echo "time guard hit"; break; fi
+                      k=$(basename "$b")
+                      timeout 30m docker run --rm --memory=10g --memory-swap=10g \
+                          -v "$PWD/batches:/in:ro" -v "$PWD/out:/out" \
+                          gosom/google-maps-scraper:latest \
+                          -input "/in/$k" -results "/out/part_$k.csv" \
+                          -depth ${{ steps.pick.outputs.depth }} -c ${{ inputs.concurrency }} \
+                          -exit-on-inactivity 3m > "out/log_$k.txt" 2>&1
+                      echo "$k exit $? rows $(($(wc -l < out/part_$k.csv 2>/dev/null || echo 1) - 1))"
+                      i=$((i + 1))
+                      [ $((i % 5)) -eq 0 ] && upload
+                  done
+                  upload
