@@ -1,0 +1,66 @@
+name: crawl
+
+on:
+  workflow_dispatch:
+    inputs:
+      chunks:
+        description: 'JSON array of chunk numbers to crawl, e.g. [7] to redo one'
+        required: true
+        default: '[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19]'
+      pages:
+        description: 'Pages per site'
+        required: false
+        default: '15'
+
+permissions:
+  contents: write
+
+jobs:
+  crawl:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix:
+        chunk: ${{ fromJSON(inputs.chunks) }}
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      DATA_KEY: ${{ secrets.DATA_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Chunk name
+        id: name
+        run: echo "nn=$(printf '%02d' ${{ matrix.chunk }})" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: crawl/requirements.txt
+
+      - name: Install
+        run: |
+          pip install -r crawl/requirements.txt
+          python -m playwright install --with-deps chromium
+
+      - name: Download input
+        run: gh release download inputs -R "$GITHUB_REPOSITORY" -p "sites_${{ steps.name.outputs.nn }}.csv" --clobber
+
+      # crawl.py stops itself at --max-minutes; `timeout` is the backstop. Both leave a valid gzip behind.
+      - name: Crawl
+        run: |
+          timeout --signal=TERM --kill-after=60 335m \
+            python crawl/crawl.py "sites_${{ steps.name.outputs.nn }}.csv" "crawl_${{ steps.name.outputs.nn }}.jsonl.gz" \
+              --pages "${{ inputs.pages }}" --concurrency 200 --pw-pool 6 --max-minutes 320
+
+      - name: Encrypt and upload
+        if: always()
+        run: |
+          f="crawl_${{ steps.name.outputs.nn }}.jsonl.gz"
+          if [ ! -s "$f" ]; then echo "no output to upload"; exit 1; fi
+          if [ -z "$DATA_KEY" ]; then echo "DATA_KEY secret is not set"; exit 1; fi
+          ls -la "$f"
+          openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:DATA_KEY -in "$f" -out "$f.enc"
+          gh release upload results "$f.enc" -R "$GITHUB_REPOSITORY" --clobber
