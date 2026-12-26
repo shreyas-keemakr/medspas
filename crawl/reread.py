@@ -98,7 +98,13 @@ class Reader:
                         html = (await page.content())[:MAX_BYTES]
                     except Exception:
                         pass
-                frames = []
+                frames, shown = [], ''
+                if len(extract(html, page.url)[1]) < THIN:
+                    # Broken markup can hide the text from the parser while the browser still shows it.
+                    try:
+                        shown = (await asyncio.wait_for(page.inner_text('body'), 5))[:60_000]
+                    except Exception:
+                        pass
                 if len(extract(html, page.url)[1]) < THIN:
                     for f in page.frames[1:12]:
                         if f.url.startswith('http') and not re.search(r'google\.|recaptcha|doubleclick|facebook\.|youtube|vimeo', f.url):
@@ -106,10 +112,10 @@ class Reader:
                                 frames.append((await asyncio.wait_for(f.inner_text('body'), 5))[:30_000])
                             except Exception:
                                 pass
-                return {'status': status, 'final': page.url, 'html': html, 'frames': frames}
+                return {'status': status, 'final': page.url, 'html': html, 'frames': frames, 'shown': shown}
             except Exception as e:
                 m = re.search(r'net::(ERR_[A-Z_]+)', str(e))
-                return {'status': 0, 'final': url, 'error': m.group(1) if m else 'timeout' if 'Timeout' in type(e).__name__ + str(e)[:80] else type(e).__name__}
+                return {'status': 0, 'final': url, 'error': m.group(1) if m else 'timeout' if 'Timeout' in type(e).__name__ + str(e)[:80] else type(e).__name__, 'why': str(e)[:200]}
             finally:
                 if ctx:
                     try:
@@ -157,15 +163,18 @@ class Reader:
             rec['error'] = 'refused'
         if res.get('html'):
             title, text, links, signals, _ = extract(res['html'], res['final'])
+            if len(res['shown']) > len(text):
+                text = res['shown']
             if len(text) < THIN and res['frames']:
                 text = '\n'.join([text, *res['frames']]).strip()
                 rec['from_frames'] = True
             tree = HTMLParser(res['html'])
             alts = [re.sub(r'\s+', ' ', n.attributes.get('alt') or '').strip()[:300] for n in tree.css('img[alt]')]
+            tels = [re.sub(r'[^0-9+]', '', n.attributes.get('href') or '')[:16] for n in tree.css('a[href^="tel:"]')]
             meta = [n.attributes.get('content') or '' for n in tree.css('meta[name="description"],meta[property="og:description"],meta[property="og:site_name"]')]
             ld = [n.text()[:4000] for n in tree.css('script[type="application/ld+json"]')][:4]
             rec.update(title=title, text=text, signals=signals, alts=[x for x in dict.fromkeys(alts) if len(x) > 2][:200],
-                       meta='\n'.join(dict.fromkeys(meta))[:2000], jsonld=ld)
+                       meta='\n'.join(dict.fromkeys(meta))[:2000], jsonld=ld, tels=list(dict.fromkeys(tels))[:20])
         self.out.write(rec)
         self.stats['pages'] += 1
         return rec, links
@@ -204,6 +213,8 @@ class Reader:
             for n, u in enumerate(variants):
                 res = await self.load(u, 60)
                 s['tries'].append(res.get('error') or ('refused' if res.get('refused') else res['status']))
+                if res.get('why'):
+                    s['why'] = res['why']
                 await asyncio.sleep(delay)
                 if res.get('refused'):
                     self.record(u, res, pids, key)
