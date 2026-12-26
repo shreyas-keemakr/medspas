@@ -15,6 +15,7 @@ import os
 import os
 import re
 import signal
+import subprocess
 import sys
 import time
 import warnings
@@ -672,6 +673,20 @@ async def main_async(args) -> int:
     return 0
 
 
+def run_locked(args) -> int:
+    """An encrypted input names real clinics: unlock it in the runner and hand over to reread.py.
+
+    Errors can quote a web address and the workflow log is public, so stderr is dropped.
+    """
+    here = os.path.dirname(os.path.abspath(__file__))
+    plain = args.in_csv + '.open'
+    subprocess.run(['openssl', 'enc', '-d', '-aes-256-cbc', '-pbkdf2', '-pass', 'env:DATA_KEY', '-in', args.in_csv, '-out', plain], check=True)
+    child = subprocess.Popen([sys.executable, os.path.join(here, 'reread.py'), plain, args.out, '--pages', str(args.pages),
+                              '--tabs', str(args.pw_pool), '--max-minutes', str(min(args.max_minutes or 300, 300))], stderr=subprocess.DEVNULL)
+    signal.signal(signal.SIGTERM, lambda *_: child.terminate())
+    return child.wait()
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument('in_csv')
@@ -683,6 +698,10 @@ def main() -> None:
     ap.add_argument('--no-playwright', action='store_true')
     ap.add_argument('--pw-pool', type=int, default=PW_POOL, help='Chromium pages open at once')
     args = ap.parse_args()
+    with open(args.in_csv, 'rb') as f:
+        locked = f.read(8) == b'Salted__'
+    if locked:
+        sys.exit(run_locked(args))
     if os.path.exists(args.out) and not args.out.endswith('.gz'):
         sys.exit('out must be a .jsonl.gz path')
     sys.exit(asyncio.run(main_async(args)))
