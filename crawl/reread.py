@@ -9,7 +9,11 @@ The log is public, so it only ever prints counts.
 import argparse
 import asyncio
 import csv
+import gzip
+import json
+import os
 import re
+import shutil
 import signal
 import socket
 import sys
@@ -52,6 +56,7 @@ class Reader:
         self.http = httpx.AsyncClient(verify=False, follow_redirects=True, timeout=30,
                                       headers={'User-Agent': f'Mozilla/5.0 (compatible; {TOKEN}/1.0)'})
         self.ua = ''
+        self.fatal = False
 
     async def chrome(self):
         async with self.lock:
@@ -60,7 +65,17 @@ class Reader:
             from playwright.async_api import async_playwright
             if not self.pw:
                 self.pw = await async_playwright().start()
-            self.browser = await self.pw.chromium.launch(headless=True, args=['--disable-dev-shm-usage', '--no-sandbox'])
+            for n in range(4):
+                try:
+                    self.browser = await self.pw.chromium.launch(headless=True, args=['--disable-dev-shm-usage', '--no-sandbox'])
+                    break
+                except Exception:
+                    # A browser that cannot start will not recover here: leave the rest to a fresh process.
+                    self.stats['launch_failed'] += 1
+                    if n == 3 or self.fatal:
+                        self.fatal = True
+                        raise
+                    await asyncio.sleep(5)
             self.ua = (f'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) '
                        f'HeadlessChrome/{self.browser.version} Safari/537.36 {TOKEN}/1.0')
             return self.browser
@@ -69,11 +84,13 @@ class Reader:
         """A crashed browser fails every page after it in milliseconds, so swap it out and try the page again."""
         for _ in range(3):
             res = await self.load_once(url, patience)
+            if self.fatal:
+                raise asyncio.CancelledError
             if res.get('error') != 'TargetClosedError':
                 break
             self.stats['browser_restarts'] += 1
             async with self.lock:
-                if self.browser and self.browser is res['browser']:
+                if self.browser and self.browser is res.get('browser'):
                     self.browser = None
                     try:
                         await asyncio.wait_for(res['browser'].close(), 10)
@@ -88,7 +105,7 @@ class Reader:
             ctx = b = None
             try:
                 b = await self.chrome()
-                ctx = await b.new_context(user_agent=self.ua, ignore_https_errors=True, locale='en-US')
+                ctx = await b.new_context(user_agent=self.ua, ignore_https_errors=True, locale='en-US', accept_downloads=False)
                 await ctx.route('**/*', lambda r: r.abort() if r.request.resource_type in ('image', 'media', 'font') else r.continue_())
                 page = await ctx.new_page()
                 resp = await page.goto(url, wait_until='commit', timeout=patience * 1000)
@@ -298,9 +315,10 @@ class Reader:
             s['site_error'] = s.get('site_error') or type(e).__name__
         finally:
             s['elapsed_s'] = round(time.monotonic() - t0, 1)
-            self.out.write(s)
-            self.stats['sites'] += 1
-            self.stats['read'] += s['pages_ok'] > 0
+            if not self.fatal:
+                self.out.write(s)
+                self.stats['sites'] += 1
+                self.stats['read'] += s['pages_ok'] > 0
 
 
 def load(path):
@@ -319,7 +337,11 @@ def load(path):
 
 
 async def run(a):
-    sites, out = load(a.in_csv), Writer(a.out)
+    seen = set()
+    if os.path.exists(a.out):
+        with gzip.open(a.out, 'rt', errors='ignore') as f:
+            seen = {d['domain'] for d in map(json.loads, f) if d['type'] == 'site'}
+    sites, out = [x for x in load(a.in_csv) if x[0] not in seen], Writer(a.out)
     rd = Reader(a, out)
     gate = asyncio.Semaphore(a.tabs * 2)
     t0 = time.monotonic()
@@ -343,7 +365,11 @@ async def run(a):
             await asyncio.sleep(60)
             out.flush()
             m = (time.monotonic() - t0) / 60
-            print(f'{m:.0f}m', dict(rd.stats), flush=True)
+            disk = shutil.disk_usage('/tmp').free // 2**20
+            print(f'{m:.0f}m', dict(rd.stats), 'disk MB', disk, 'load', os.getloadavg()[0], flush=True)
+            if rd.fatal:
+                stop()
+                return
             if m > a.max_minutes:
                 stop()
                 return
@@ -359,6 +385,7 @@ async def run(a):
                 await asyncio.wait_for(c, 15)
         except Exception:
             pass
+    return 3 if rd.fatal else 0
 
 
 if __name__ == '__main__':
@@ -369,4 +396,4 @@ if __name__ == '__main__':
     ap.add_argument('--tabs', type=int, default=6)
     ap.add_argument('--max-minutes', type=float, default=300)
     csv.field_size_limit(sys.maxsize)
-    asyncio.run(run(ap.parse_args()))
+    sys.exit(asyncio.run(run(ap.parse_args())))

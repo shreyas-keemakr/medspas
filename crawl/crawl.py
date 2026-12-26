@@ -681,8 +681,22 @@ def run_locked(args) -> int:
     here = os.path.dirname(os.path.abspath(__file__))
     plain = args.in_csv + '.open'
     subprocess.run(['openssl', 'enc', '-d', '-aes-256-cbc', '-pbkdf2', '-pass', 'env:DATA_KEY', '-in', args.in_csv, '-out', plain], check=True)
+    left = min(args.max_minutes or 300, 300)
+    for attempt in range(12):
+        t0 = time.monotonic()
+        code = run_child(args, here, plain, left)
+        left -= (time.monotonic() - t0) / 60
+        print(f'pass {attempt + 1} exit {code}', flush=True)
+        if code != 3 or left < 5:
+            break
+        subprocess.run('pkill -9 -f headless_shell; rm -rf /tmp/playwright*', shell=True, check=False)
+        time.sleep(5)
+    return 1 if code == 3 else code
+
+
+def run_child(args, here, plain, minutes) -> int:
     child = subprocess.Popen([sys.executable, os.path.join(here, 'reread.py'), plain, args.out, '--pages', str(args.pages),
-                              '--tabs', str(args.pw_pool), '--max-minutes', str(min(args.max_minutes or 300, 300))], stderr=subprocess.DEVNULL)
+                              '--tabs', str(args.pw_pool), '--max-minutes', str(minutes)], stderr=subprocess.DEVNULL)
     signal.signal(signal.SIGTERM, lambda *_: child.terminate())
     return child.wait()
 
