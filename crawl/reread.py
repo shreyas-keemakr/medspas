@@ -66,9 +66,26 @@ class Reader:
             return self.browser
 
     async def load(self, url, patience):
+        """A crashed browser fails every page after it in milliseconds, so swap it out and try the page again."""
+        for _ in range(3):
+            res = await self.load_once(url, patience)
+            if res.get('error') != 'TargetClosedError':
+                break
+            self.stats['browser_restarts'] += 1
+            async with self.lock:
+                if self.browser and self.browser is res['browser']:
+                    self.browser = None
+                    try:
+                        await asyncio.wait_for(res['browser'].close(), 10)
+                    except Exception:
+                        pass
+        res.pop('browser', None)
+        return res
+
+    async def load_once(self, url, patience):
         """One page load. Returns a dict with status, final url, html, frame text; or an error name."""
         async with self.tabs:
-            ctx = None
+            ctx = b = None
             try:
                 b = await self.chrome()
                 ctx = await b.new_context(user_agent=self.ua, ignore_https_errors=True, locale='en-US')
@@ -115,7 +132,7 @@ class Reader:
                 return {'status': status, 'final': page.url, 'html': html, 'frames': frames, 'shown': shown}
             except Exception as e:
                 m = re.search(r'net::(ERR_[A-Z_]+)', str(e))
-                return {'status': 0, 'final': url, 'error': m.group(1) if m else 'timeout' if 'Timeout' in type(e).__name__ + str(e)[:80] else type(e).__name__, 'why': str(e)[:200]}
+                return {'status': 0, 'final': url, 'error': m.group(1) if m else 'timeout' if 'Timeout' in type(e).__name__ + str(e)[:80] else type(e).__name__, 'why': str(e)[:200], 'browser': b}
             finally:
                 if ctx:
                     try:
