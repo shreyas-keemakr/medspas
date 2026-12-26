@@ -6,5 +6,9 @@ set -euo pipefail
 : "${REPO:?}" "${ENV_DIR:?}"
 DATA_KEY="$(grep '^DATA_KEY=' "$ENV_DIR/.env" | cut -d= -f2-)"; export DATA_KEY
 t=$(mktemp -d); trap 'rm -rf "$t"' EXIT
-for f in "$@"; do openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:DATA_KEY -in "$f" -out "$t/$(b=$(basename "$f"); case "$b" in sites_*) echo "$b" ;; *) echo "$b.enc" ;; esac)"; done
+for f in "$@"; do
+    o=$(basename "$f")
+    [[ "$o" == sites_* ]] || o="$o.enc"
+    openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:DATA_KEY -in "$f" -out "$t/$o"
+done
 gh release upload inputs -R "$REPO" --clobber "$t"/*
